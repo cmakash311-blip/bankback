@@ -49,6 +49,48 @@ def validate_pdf_upload(filename: str, content: bytes) -> str:
     return safe_name
 
 
+async def stream_pdf_upload_to_path(upload_file, dest_path: Path) -> str:
+    """Stream an UploadFile to disk in chunks while validating extension, size, and magic header."""
+    safe_name = sanitize_filename(upload_file.filename or "statement.pdf", fallback="statement.pdf")
+    if not safe_name.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail=f"Only PDF files are allowed: {safe_name}")
+
+    total_bytes = 0
+    first_chunk_checked = False
+    mb_limit = MAX_PDF_BYTES // (1024 * 1024)
+
+    try:
+        with open(dest_path, "wb") as out_f:
+            while True:
+                chunk = await upload_file.read(512 * 1024)
+                if not chunk:
+                    break
+                if not first_chunk_checked:
+                    first_chunk_checked = True
+                    if not chunk[:1024].lstrip().startswith(PDF_MAGIC):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"File '{safe_name}' is not a valid PDF document",
+                        )
+                total_bytes += len(chunk)
+                if total_bytes > MAX_PDF_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File '{safe_name}' exceeds {mb_limit} MB limit",
+                    )
+                out_f.write(chunk)
+    except Exception:
+        if dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+        raise
+
+    if total_bytes == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Uploaded file is empty: {safe_name}")
+
+    return safe_name
+
+
 def generate_batch_token() -> str:
     """Generate a 256-bit URL-safe capability token for batch access."""
     return secrets.token_urlsafe(32)

@@ -2,11 +2,15 @@
 
 import logging
 import os
+import shutil
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -23,16 +27,29 @@ from .parser import parse_pdf_statement
 from .security import (
     MAX_BATCH_FILES,
     SecurityHeadersMiddleware,
+    generate_batch_token,
+    safe_path_join,
     sanitize_filename,
-    validate_pdf_upload,
+    stream_pdf_upload_to_path,
     verify_optional_access_key,
 )
-from .storage import create_batch, load_batch, save_batch
+from .storage import (
+    BATCH_DATA_DIR,
+    create_batch,
+    create_job_record,
+    get_temp_upload_dir,
+    load_batch,
+    load_job_record,
+    save_batch,
+    update_job_record,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("party_statement_api")
 
 limiter = Limiter(key_func=get_remote_address)
+# Keep PDF parsing single-worker by default to stay well within Render Free Tier 512MB RAM
+pdf_executor = ThreadPoolExecutor(max_workers=int(os.getenv("PDF_WORKERS", "1")))
 
 app = FastAPI(
     title="Party-Wise Bank Statement Separator API",
@@ -117,9 +134,87 @@ def _serialize_batch_response(batch_data: dict[str, Any], include_token: bool = 
     return res
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error on %s", request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error while processing request"})
+
+
 @app.get("/api/health")
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+def _process_upload_job(
+    job_id: str,
+    staged_files: list[tuple[str, Path]],
+    tmp_dir: Path,
+    existing_batch_id: Optional[str] = None,
+    existing_batch_token: Optional[str] = None,
+) -> None:
+    try:
+        metadata_list: list[dict[str, str]] = []
+        all_txns: list[dict[str, Any]] = []
+        all_warnings: list[str] = []
+        total_files = len(staged_files)
+
+        for f_idx, (safe_name, pdf_path) in enumerate(staged_files, 1):
+            def on_page(page_num: int, total_pages: int, fname: str = safe_name, idx: int = f_idx) -> None:
+                if page_num == 1 or page_num % 3 == 0 or page_num == total_pages:
+                    update_job_record(
+                        job_id,
+                        files_done=idx - 1,
+                        current_file=fname,
+                        current_page=page_num,
+                        total_pages=total_pages,
+                        message=f"Extracting {fname} ({idx}/{total_files}) — page {page_num} of {total_pages}",
+                    )
+
+            try:
+                parsed = parse_pdf_statement(filename=safe_name, pdf_path=pdf_path, progress_cb=on_page)
+            except ValueError:
+                update_job_record(
+                    job_id,
+                    status="error",
+                    error=f"Could not parse PDF '{safe_name}'. Ensure it is a valid tabular statement.",
+                )
+                return
+
+            metadata_list.append(parsed["metadata"])
+            all_txns.extend(parsed["transactions"])
+            all_warnings.extend(parsed["warnings"])
+
+        if not all_txns:
+            update_job_record(
+                job_id,
+                status="error",
+                error="No tabular transactions were detected in the uploaded PDF(s). Please check that the PDF contains selectable text tables (not scanned images).",
+            )
+            return
+
+        if existing_batch_id:
+            batch = load_batch(existing_batch_id, existing_batch_token)
+            batch["files"].extend(metadata_list)
+            batch["raw_transactions"].extend(all_txns)
+            batch["warnings"].extend(all_warnings)
+            save_batch(batch)
+            target_batch_id = batch["batch_id"]
+        else:
+            batch = create_batch(metadata_list, all_txns, all_warnings)
+            target_batch_id = batch["batch_id"]
+
+        update_job_record(
+            job_id,
+            status="done",
+            files_done=total_files,
+            batch_id=target_batch_id,
+            message=f"Completed {len(all_txns)} transactions",
+        )
+    except Exception:
+        logger.exception("Background PDF job %s failed", job_id)
+        update_job_record(job_id, status="error", error="Failed while processing uploaded PDF(s)")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @app.post("/api/batches/upload", dependencies=[Depends(verify_optional_access_key)])
@@ -133,24 +228,32 @@ async def upload_statements(
     if len(files) > MAX_BATCH_FILES:
         raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_FILES} PDF files per upload")
 
+    stage_id = str(uuid.uuid4())
+    tmp_dir = get_temp_upload_dir(stage_id)
     metadata_list: list[dict[str, str]] = []
     all_txns: list[dict[str, Any]] = []
     all_warnings: list[str] = []
 
-    for upload in files:
-        raw_bytes = await upload.read()
-        safe_name = validate_pdf_upload(upload.filename or "statement.pdf", raw_bytes)
-        try:
-            parsed = parse_pdf_statement(raw_bytes, safe_name)
-        except ValueError:
-            raise HTTPException(status_code=400, detail=f"Could not parse PDF '{safe_name}'. Ensure it is a valid tabular statement.")
-        except Exception:
-            logger.exception("Unexpected error parsing PDF")
-            raise HTTPException(status_code=500, detail=f"Failed while reading '{safe_name}'")
+    try:
+        for idx, upload in enumerate(files):
+            dest_path = safe_path_join(tmp_dir, f"{idx}.pdf")
+            safe_name = await stream_pdf_upload_to_path(upload, dest_path)
+            try:
+                parsed = parse_pdf_statement(filename=safe_name, pdf_path=dest_path)
+            except ValueError:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Could not parse PDF '{safe_name}'. Ensure it is a valid tabular statement.",
+                )
+            except Exception:
+                logger.exception("Unexpected error parsing PDF")
+                raise HTTPException(status_code=500, detail=f"Failed while reading '{safe_name}'")
 
-        metadata_list.append(parsed["metadata"])
-        all_txns.extend(parsed["transactions"])
-        all_warnings.extend(parsed["warnings"])
+            metadata_list.append(parsed["metadata"])
+            all_txns.extend(parsed["transactions"])
+            all_warnings.extend(parsed["warnings"])
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if not all_txns:
         raise HTTPException(
@@ -160,6 +263,108 @@ async def upload_statements(
 
     batch = create_batch(metadata_list, all_txns, all_warnings)
     return _serialize_batch_response(batch, include_token=True)
+
+
+@app.post("/api/batches/upload-async", status_code=202, dependencies=[Depends(verify_optional_access_key)])
+@limiter.limit("20/minute")
+async def upload_statements_async(
+    request: Request,
+    files: list[UploadFile] = File(...),
+) -> dict[str, Any]:
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one PDF statement")
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(status_code=400, detail=f"Maximum {MAX_BATCH_FILES} PDF files per upload")
+
+    job_id = str(uuid.uuid4())
+    job_token = generate_batch_token()
+    tmp_dir = get_temp_upload_dir(job_id)
+    staged: list[tuple[str, Path]] = []
+
+    try:
+        for idx, upload in enumerate(files):
+            dest_path = safe_path_join(tmp_dir, f"{idx}.pdf")
+            safe_name = await stream_pdf_upload_to_path(upload, dest_path)
+            staged.append((safe_name, dest_path))
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    create_job_record(job_id, job_token, total_files=len(staged))
+    pdf_executor.submit(_process_upload_job, job_id, staged, tmp_dir)
+    return {
+        "job_id": job_id,
+        "job_token": job_token,
+        "status": "processing",
+        "total_files": len(staged),
+    }
+
+
+@app.post("/api/batches/{batch_id}/append-async", status_code=202, dependencies=[Depends(verify_optional_access_key)])
+@limiter.limit("20/minute")
+async def append_statements_async(
+    request: Request,
+    batch_id: str,
+    files: list[UploadFile] = File(...),
+    x_batch_token: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    batch = load_batch(batch_id, x_batch_token)
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one PDF statement")
+    if len(batch["files"]) + len(files) > MAX_BATCH_FILES:
+        raise HTTPException(status_code=400, detail=f"Batch cannot exceed {MAX_BATCH_FILES} PDF files")
+
+    job_id = str(uuid.uuid4())
+    job_token = generate_batch_token()
+    tmp_dir = get_temp_upload_dir(job_id)
+    staged: list[tuple[str, Path]] = []
+
+    try:
+        for idx, upload in enumerate(files):
+            dest_path = safe_path_join(tmp_dir, f"{idx}.pdf")
+            safe_name = await stream_pdf_upload_to_path(upload, dest_path)
+            staged.append((safe_name, dest_path))
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    create_job_record(job_id, job_token, total_files=len(staged))
+    pdf_executor.submit(_process_upload_job, job_id, staged, tmp_dir, batch["batch_id"], batch["batch_token"])
+    return {
+        "job_id": job_id,
+        "job_token": job_token,
+        "status": "processing",
+        "total_files": len(staged),
+    }
+
+
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(verify_optional_access_key)])
+@limiter.limit("120/minute")
+def get_job_status(
+    request: Request,
+    job_id: str,
+    x_batch_token: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    job = load_job_record(job_id, x_batch_token)
+    res: dict[str, Any] = {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "total_files": job["total_files"],
+        "files_done": job["files_done"],
+        "current_file": job["current_file"],
+        "current_page": job["current_page"],
+        "total_pages": job["total_pages"],
+        "message": job["message"],
+        "error": job["error"],
+    }
+    if job["status"] == "done" and job.get("batch_id"):
+        batch_file = safe_path_join(BATCH_DATA_DIR, job["batch_id"], "batch.json")
+        if batch_file.exists():
+            import json as _json
+
+            batch_data = _json.loads(batch_file.read_text(encoding="utf-8"))
+            res["batch"] = _serialize_batch_response(batch_data, include_token=True)
+    return res
 
 
 @app.post("/api/batches/{batch_id}/append", dependencies=[Depends(verify_optional_access_key)])
@@ -176,20 +381,25 @@ async def append_statements(
     if len(batch["files"]) + len(files) > MAX_BATCH_FILES:
         raise HTTPException(status_code=400, detail=f"Batch cannot exceed {MAX_BATCH_FILES} PDF files")
 
-    for upload in files:
-        raw_bytes = await upload.read()
-        safe_name = validate_pdf_upload(upload.filename or "statement.pdf", raw_bytes)
-        try:
-            parsed = parse_pdf_statement(raw_bytes, safe_name)
-        except ValueError:
-            raise HTTPException(status_code=400, detail=f"Could not parse PDF '{safe_name}'.")
-        except Exception:
-            logger.exception("Unexpected error appending PDF")
-            raise HTTPException(status_code=500, detail=f"Failed while reading '{safe_name}'")
+    stage_id = str(uuid.uuid4())
+    tmp_dir = get_temp_upload_dir(stage_id)
+    try:
+        for idx, upload in enumerate(files):
+            dest_path = safe_path_join(tmp_dir, f"{idx}.pdf")
+            safe_name = await stream_pdf_upload_to_path(upload, dest_path)
+            try:
+                parsed = parse_pdf_statement(filename=safe_name, pdf_path=dest_path)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Could not parse PDF '{safe_name}'.")
+            except Exception:
+                logger.exception("Unexpected error appending PDF")
+                raise HTTPException(status_code=500, detail=f"Failed while reading '{safe_name}'")
 
-        batch["files"].append(parsed["metadata"])
-        batch["raw_transactions"].extend(parsed["transactions"])
-        batch["warnings"].extend(parsed["warnings"])
+            batch["files"].append(parsed["metadata"])
+            batch["raw_transactions"].extend(parsed["transactions"])
+            batch["warnings"].extend(parsed["warnings"])
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     save_batch(batch)
     return _serialize_batch_response(batch, include_token=False)

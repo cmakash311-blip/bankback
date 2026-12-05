@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import re
 from datetime import datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 import pymupdf as fitz
 import pdfplumber
@@ -280,15 +282,26 @@ def _row_to_transaction(
     }
 
 
-def parse_pdf_statement(pdf_bytes: bytes, filename: str) -> dict[str, Any]:
+def parse_pdf_statement(
+    pdf_bytes: bytes | None = None,
+    filename: str = "statement.pdf",
+    pdf_path: Path | str | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
     """Parse all transaction rows and metadata from an uploaded Indian bank statement PDF."""
     try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        if pdf_path is not None:
+            doc = fitz.open(str(pdf_path))
+        elif pdf_bytes is not None:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        else:
+            raise ValueError("No PDF input provided")
     except Exception as exc:
         raise ValueError(f"Unable to open PDF '{filename}'") from exc
 
     total_pages = len(doc)
     if total_pages == 0:
+        doc.close()
         raise ValueError(f"PDF '{filename}' has 0 pages")
 
     first_text = doc[0].get_text("text")
@@ -302,12 +315,17 @@ def parse_pdf_statement(pdf_bytes: bytes, filename: str) -> dict[str, Any]:
 
     try:
         for p_idx in range(total_pages):
+            if progress_cb is not None:
+                progress_cb(p_idx + 1, total_pages)
             page = doc[p_idx]
             raw_tables = _extract_tables_from_page_fitz(page)
             if not raw_tables:
                 if plumber_doc is None:
-                    plumber_doc = pdfplumber.open(io.BytesIO(pdf_bytes))
-                if p_idx < len(plumber_doc.pages):
+                    if pdf_path is not None:
+                        plumber_doc = pdfplumber.open(str(pdf_path))
+                    elif pdf_bytes is not None:
+                        plumber_doc = pdfplumber.open(io.BytesIO(pdf_bytes))
+                if plumber_doc is not None and p_idx < len(plumber_doc.pages):
                     p_page = plumber_doc.pages[p_idx]
                     raw_tables = p_page.extract_tables() or []
                     if not raw_tables:
@@ -323,6 +341,8 @@ def parse_pdf_statement(pdf_bytes: bytes, filename: str) -> dict[str, Any]:
                             )
                             or []
                         )
+                    # Clear pdfplumber per-page cache to keep memory low on 512MB hosts
+                    p_page.flush_cache()
             if not raw_tables:
                 warnings.append(f"No table detected on page {p_idx + 1} of {filename}")
                 continue
@@ -355,10 +375,18 @@ def parse_pdf_statement(pdf_bytes: bytes, filename: str) -> dict[str, Any]:
                             prev = transactions[-1]
                             if prev["page"] == p_idx + 1 or prev["page"] == p_idx:
                                 prev["description"] = f"{prev['description']} {cells[desc_idx]}".strip()
+
+            # Periodically shrink MuPDF internal store to keep RAM low on Render Free Tier
+            if (p_idx + 1) % 5 == 0:
+                fitz.TOOLS.store_shrink(100)
+            if (p_idx + 1) % 20 == 0:
+                gc.collect()
     finally:
         if plumber_doc is not None:
             plumber_doc.close()
         doc.close()
+        fitz.TOOLS.store_shrink(100)
+        gc.collect()
 
     # Check sequential integrity when source PDF had Sr No
     if transactions and last_hmap and "sr_no" in last_hmap:

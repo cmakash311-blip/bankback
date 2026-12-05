@@ -110,6 +110,33 @@ def test_generic_multi_bank_statement_and_exports() -> None:
     assert "ACME CONTROLS PVT LTD" in csv_res.text
 
 
+def test_async_upload_job_polling() -> None:
+    pdf_bytes = _make_generic_bank_pdf()
+    start_res = client.post(
+        "/api/batches/upload-async",
+        files=[("files", ("async_test.pdf", pdf_bytes, "application/pdf"))],
+    )
+    assert start_res.status_code == 202, start_res.text
+    job = start_res.json()
+    assert job["status"] == "processing"
+
+    import time
+
+    final = None
+    for _ in range(30):
+        poll = client.get(f"/api/jobs/{job['job_id']}", headers={"X-Batch-Token": job["job_token"]})
+        assert poll.status_code == 200
+        body = poll.json()
+        if body["status"] == "done":
+            final = body
+            break
+        assert body["status"] != "error", body.get("error")
+        time.sleep(0.1)
+
+    assert final is not None
+    assert final["batch"]["summary"]["total_transactions"] == 3
+
+
 def test_real_bob_statements_multi_upload() -> None:
     pdf_a = WORKSPACE_ROOT / "Account Statement for XXXXXXXXXX0003(2).pdf"
     pdf_b = WORKSPACE_ROOT / "Account Statement for XXXXXXXXXX0003(3).pdf"

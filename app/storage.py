@@ -71,3 +71,52 @@ def save_batch(batch_data: dict[str, Any]) -> None:
     clean_id = validate_batch_id(batch_data["batch_id"])
     batch_file = safe_path_join(BATCH_DATA_DIR, clean_id, "batch.json")
     batch_file.write_text(json.dumps(batch_data, ensure_ascii=False), encoding="utf-8")
+
+
+def get_temp_upload_dir(sub_id: str) -> Path:
+    clean_id = validate_batch_id(sub_id)
+    tmp_dir = safe_path_join(BATCH_DATA_DIR, "_tmp", clean_id)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    return tmp_dir
+
+
+def create_job_record(job_id: str, job_token: str, total_files: int) -> dict[str, Any]:
+    clean_id = validate_batch_id(job_id)
+    jobs_dir = safe_path_join(BATCH_DATA_DIR, "_jobs")
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "job_id": clean_id,
+        "job_token": job_token,
+        "status": "processing",
+        "total_files": total_files,
+        "files_done": 0,
+        "current_file": "",
+        "current_page": 0,
+        "total_pages": 0,
+        "message": "Queued for PDF extraction...",
+        "batch_id": None,
+        "error": None,
+    }
+    job_file = safe_path_join(jobs_dir, f"{clean_id}.json")
+    job_file.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    return record
+
+
+def update_job_record(job_id: str, **updates: Any) -> None:
+    clean_id = validate_batch_id(job_id)
+    job_file = safe_path_join(BATCH_DATA_DIR, "_jobs", f"{clean_id}.json")
+    if not job_file.exists():
+        return
+    record = json.loads(job_file.read_text(encoding="utf-8"))
+    record.update(updates)
+    job_file.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+
+def load_job_record(job_id: str, provided_token: str | None) -> dict[str, Any]:
+    clean_id = validate_batch_id(job_id)
+    job_file = safe_path_join(BATCH_DATA_DIR, "_jobs", f"{clean_id}.json")
+    if not job_file.exists():
+        raise HTTPException(status_code=404, detail="Job not found")
+    record = json.loads(job_file.read_text(encoding="utf-8"))
+    verify_batch_token(record["job_token"], provided_token)
+    return record
