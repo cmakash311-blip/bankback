@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: party-statement-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: APP_ACCESS_KEY
+        sync: false
+      - key: ENABLE_DOCS
+        value: "false"
